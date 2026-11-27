@@ -2,18 +2,24 @@
 MCP-сервер для Obsidian-хранилища.
 
 Это SERVER в терминах MCP:
-  Host (client.py + DeepSeek)  →  Client (SDK)  →  Server (этот файл)
+  Host (менеджер + DeepSeek)  →  Client (SDK)  →  HTTP /mcp (этот файл)
 
 Сервер не вызывает LLM. Он только отдаёт данные через tools.
+Клиент подключается по адресу и может быть на другой машине.
 Чтение файлов живёт в notes.py.
 LLM решает, какой tool вызвать — это делает host в client.py.
 """
 
 from __future__ import annotations
 
+import os
+
+from dotenv import load_dotenv
 from mcp.server import MCPServer
 
 import notes
+
+load_dotenv()
 
 mcp = MCPServer(
     "obsidian-notes",
@@ -57,6 +63,7 @@ def read_note(path: str) -> str:
 
 
 if __name__ == "__main__":
-    # transport="stdio" — host запускает сервер как subprocess
-    # и общается через stdin/stdout JSON-RPC сообщениями.
-    mcp.run(transport="stdio")
+    # HTTP, чтобы клиент был на другой машине. Адрес задаёт он сам, через MCP_URL.
+    host = os.getenv("MCP_HOST", "127.0.0.1")
+    port = int(os.getenv("MCP_PORT", "8100"))
+    mcp.run(transport="streamable-http", host=host, port=port)
