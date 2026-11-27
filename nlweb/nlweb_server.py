@@ -2,13 +2,11 @@
 NLWeb-сервер заметок: POST /ask и GET /ask.
 
 Клиент присылает вопрос на естественном языке.
-Сервер сам ищет заметки и, в режимах summarize и generate, зовёт LLM.
-Сессии нет: прошлые вопросы приходят в поле prev.
+Сервер ищет заметки и возвращает JSON. Модель он не вызывает:
+текст в режимах summarize и generate пишет клиент по полю results.
 
-Ответ — один JSON (streaming здесь всегда выключен по факту ответа):
-  query_id, results[{url, name, site, score, description, schema_object}]
-  summary — в режиме summarize
-  answer  — в режиме generate
+Сессии нет. Ответ — один JSON:
+  query_id, mode, results[{url, name, site, score, description, schema_object}]
 """
 
 from __future__ import annotations
@@ -23,29 +21,12 @@ from urllib.parse import parse_qs, urlparse
 from dotenv import load_dotenv
 
 import notes
-from llm import Llm, create_llm
 
 load_dotenv()
 
 SITE_NAME = "obsidian"
 _MODES = {"list", "summarize", "generate"}
 _KNOWN_SITES = {"obsidian", "all", "*"}
-
-_ANSWER_SYSTEM = """\
-Ты отвечаешь по личному хранилищу заметок Obsidian.
-Пиши по-русски, кратко и по делу.
-Опирайся только на фрагменты заметок. Не выдумывай то, чего в них нет.
-Если фрагментов мало — так и скажи.
-"""
-
-
-def parse_prev(value) -> list[str]:
-    """prev — список вопросов или строка через запятую, как в протоколе NLWeb."""
-    if value is None or value == "":
-        return []
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
-    return [part.strip() for part in str(value).split(",") if part.strip()]
 
 
 def _site_token(value) -> str:
@@ -73,32 +54,7 @@ def _result_item(hit: notes.NoteHit, site: str) -> dict:
     }
 
 
-def _prompt(query: str, prev: list[str], hits: list[notes.NoteHit], mode: str) -> list[dict]:
-    history = "\n".join(f"- {item}" for item in prev) if prev else "(нет)"
-    if hits:
-        blocks = "\n\n".join(f"## {hit.rel}\n{hit.excerpt}" for hit in hits)
-    else:
-        blocks = "(совпадений нет)"
-    if mode == "summarize":
-        task = (
-            "Кратко перескажи, что в этих заметках относится к вопросу. "
-            "Не добавляй фактов со стороны."
-        )
-    else:
-        task = "Ответь на вопрос по этим заметкам."
-    user = (
-        f"Прошлые вопросы:\n{history}\n\n"
-        f"Вопрос:\n{query}\n\n"
-        f"{task}\n\n"
-        f"Фрагменты:\n{blocks}"
-    )
-    return [
-        {"role": "system", "content": _ANSWER_SYSTEM},
-        {"role": "user", "content": user},
-    ]
-
-
-def handle_ask(payload: dict, llm: Llm | None = None) -> tuple[int, dict]:
+def handle_ask(payload: dict) -> tuple[int, dict]:
     """Один запрос /ask. Возвращает HTTP-статус и JSON-тело."""
     if not isinstance(payload, dict):
         return 400, {"error": "Нужен JSON-объект."}
@@ -116,10 +72,9 @@ def handle_ask(payload: dict, llm: Llm | None = None) -> tuple[int, dict]:
         }
 
     site = _site_token(payload.get("site"))
-    prev = parse_prev(payload.get("prev"))
     search_query = str(payload.get("decontextualized_query") or "").strip() or query
 
-    print(f"  → /ask mode={mode} query={query!r} prev={len(prev)}")
+    print(f"  → /ask mode={mode} query={query!r}")
 
     if site.lower() not in _KNOWN_SITES:
         body = {
@@ -136,38 +91,9 @@ def handle_ask(payload: dict, llm: Llm | None = None) -> tuple[int, dict]:
     except FileNotFoundError as exc:
         return 500, {"query_id": query_id, "mode": mode, "error": str(exc)}
 
-    shown_site = SITE_NAME
-    results = [_result_item(hit, shown_site) for hit in hits]
-    body: dict = {"query_id": query_id, "mode": mode, "results": results}
-
-    if mode == "list":
-        print(f"  ← results: {len(results)}")
-        return 200, body
-
-    if not hits:
-        text = f"Ничего не найдено по запросу: {query!r}"
-        key = "summary" if mode == "summarize" else "answer"
-        body[key] = text
-        print("  ← results: 0")
-        return 200, body
-
-    try:
-        model = llm if llm is not None else create_llm()
-        reply = model.chat(_prompt(query, prev, hits, mode), [])
-    except ValueError as exc:
-        return 500, {"query_id": query_id, "mode": mode, "results": results, "error": str(exc)}
-    except Exception as exc:
-        return 502, {
-            "query_id": query_id,
-            "mode": mode,
-            "results": results,
-            "error": f"LLM не ответила: {exc}",
-        }
-
-    text = (reply.content or "").strip() or "(пустой ответ модели)"
-    body["summary" if mode == "summarize" else "answer"] = text
-    print(f"  ← results: {len(results)}, {mode}: {len(text)} символов")
-    return 200, body
+    results = [_result_item(hit, SITE_NAME) for hit in hits]
+    print(f"  ← results: {len(results)}")
+    return 200, {"query_id": query_id, "mode": mode, "results": results}
 
 
 class AskHandler(BaseHTTPRequestHandler):
@@ -210,7 +136,6 @@ class AskHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def log_message(self, fmt: str, *args) -> None:
-        # Свой лог печатает handle_ask. Стандартный access-log не дублируем.
         return
 
 
@@ -224,7 +149,7 @@ def serve(host: str | None = None, port: int | None = None) -> None:
         sys.exit(1)
 
     print(f"NLWeb /ask на http://{bind_host}:{bind_port}/ask")
-    print("Режимы: list, summarize, generate. Остановка — Ctrl+C.")
+    print("Сервер возвращает найденные заметки. Текст ответа пишет клиент. Остановка — Ctrl+C.")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
